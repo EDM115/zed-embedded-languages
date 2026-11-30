@@ -4,7 +4,7 @@ id = "embedded-languages-lsp"
 name = "Embedded Languages"
 repository = "https://github.com/EDM115/zed-embedded-languages"
 schema_version = 1
-version = "1.1.0"
+version = "1.1.1"
 
 [language_servers.embedded-languages]
 name = "Embedded Languages"
@@ -522,6 +522,7 @@ languages = [
   "Structurizr DSL",
   "Stylus",
   "Styx",
+  "Super",
   "Surreal Query Language",
   "Svelte",
   "Sway",
@@ -1184,6 +1185,7 @@ languages = [
 "Structurizr DSL" = "structurizr dsl"
 "Stylus" = "stylus"
 "Styx" = "styx"
+"Super" = "super"
 "Surreal Query Language" = "surreal query language"
 "Svelte" = "svelte"
 "Sway" = "sway"

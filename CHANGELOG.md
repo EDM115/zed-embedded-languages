@@ -1,5 +1,10 @@
 # `zed-embedded-languages` changelog
 
+## v1.1.1
+
+🐛 fix : highlight SQL in indented multiline INI values, including standalone JOIN fragments and MariaDB CAST expressions with CHARACTER SET  
+📦 chore : register Super as a host language
+
 ## v1.1.0
 
 ✨ feat : register Goose, Rd and Zamak as host languages  
@@ -10,8 +15,6 @@
 📦 chore : Zed downloads the companion server and its dependencies as a separate versioned release asset and reuses the local installation on subsequent starts
 
 ## v0.3.0
-
-### Changes
 
 ✨ feat : detect SQL after leading comments, recursive CTEs and simple `SELECT` expressions without `FROM`  
 ✨ feat : recognize nested JSON arrays, more HTML & XML fragments and distinctive SCSS, TOML, nginx, Dockerfile & PowerShell syntax  
@@ -27,8 +30,6 @@
 ### Breaking changes
 
 💥 📦 chore : the Zed extension ID is now `embedded-languages-lsp`. Remove the 0.1.x extension before upgrading. The language server ID in Zed settings is still `embedded-languages`
-
-### Changes
 
 ✨ feat : register host languages from Zed's published language, grammar and language server extensions. Refresh the local manifest to add hosts released after this version.  
 ✨ feat : reuse compatible installed Tree-sitter grammars and queries as both hosts and targets, with bundled parsers for additional common host languages  

@@ -27,6 +27,7 @@ const jsonQuery = `
 `;
 const sqlSignature =
   /^(?:(?:--[^\r\n]*(?:\r\n?|\n)|\/\*[\s\S]*?\*\/)\s*)*(?:select\s+(?=\S)(?:[\d*'"]|distinct\b|current_(?:date|time|timestamp|user)\b|[a-z_]\w*\s*\(|[\s\S]+?\bfrom\s+\S)|with\s+(?:recursive\s+)?[\w"]+\s*(?:\([^)]*\)\s*)?as\s*\(|(?:insert|replace)\s+into\s|update\s+\S+\s+set\s|delete\s+from\s|(?:create|drop|alter|truncate)\s+(?:(?:or\s+replace|temporary|temp)\s+)?(?:table|view|database|schema|index|function|trigger|type)\b)/i;
+const sqlJoinSignature = /^(?:(?:(?:left|right|full)(?:\s+outer)?|inner|cross|natural)\s+)?join\s+\S/i;
 const sqlParameter =
   /--[^\r\n]*|\/\*[\s\S]*?\*\/|(['"\x60])(?:\1\1|\\[\s\S]|(?!\1)[^\\])*\1|\$(\w*)\$[\s\S]*?\$\2\$|::|(%\([a-z_]\w*\)[sdf]|%[sdf]\b|\?\d+\b|(?<![\w$])[:$][a-z_]\w*)/gi;
 const htmlVoidTags = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
@@ -34,6 +35,7 @@ const htmlOptionalEndTags =
   /^(?:colgroup|dd|dt|li|optgroup|option|p|rp|rt|tbody|td|tfoot|th|thead|tr)$/i;
 const detectors = [
   ["sql", sqlSignature],
+  ["sql", sqlJoinSignature],
   ["json", /^(?:\{\s*"[\s\S]*\}|\[\s*(?:[["{\d-]|true\b|false\b|null\b)[\s\S]*\])$/],
   [
     "xml",
@@ -155,8 +157,8 @@ function pythonMarker(node, source) {
     : undefined;
 }
 
-function explicitMarker(node, source) {
-  const line = source.lastIndexOf("\n", node.startIndex - 1);
+function explicitMarker(startIndex, source) {
+  const line = source.lastIndexOf("\n", startIndex - 1);
 
   if (line < 0) {
     return undefined;
@@ -168,6 +170,46 @@ function explicitMarker(node, source) {
   return /^(?:#|\/\/|--|;|\/\*|<!--)\s*language\s*=\s*([\w.+ -]+?)\s*(?:\*\/|-->)?$/i
     .exec(previous)?.[1]
     .toLowerCase();
+}
+
+function iniRegions(source) {
+  const regions = [];
+  let value;
+
+  function finishValue() {
+    if (!value || value.end <= value.start || value.end - value.start > 32768) {
+      return;
+    }
+
+    const { start, end, marker } = value;
+    // Preserve the original offsets while omitting full-line INI comments from the embedded snippet
+    const text = source.slice(start, end).replace(/(?<=[\r\n])[ \t]*[#;][^\r\n]*/g, (line) =>
+      " ".repeat(line.length),
+    );
+    regions.push([{ start, text, marker, holes: [] }]);
+  }
+
+  for (const { index, 1: indent, 2: line } of source.matchAll(/^([ \t]*)([^\r\n]*)/gm)) {
+    if (!line || /^[#;]/.test(line)) {
+      continue;
+    }
+
+    const start = index + indent.length;
+    const end = start + line.length;
+    if (value && indent.length > value.indent) {
+      value.end = end;
+      continue;
+    }
+
+    finishValue();
+    const setting = /^[^\s[=;#][^=[;#]*=[ \t]*/.exec(line);
+    value = setting
+      ? { start: start + setting[0].length, end, indent: indent.length, marker: explicitMarker(start, source) }
+      : undefined;
+  }
+  finishValue();
+
+  return regions;
 }
 
 function stringRegion(node, source, host) {
@@ -190,7 +232,7 @@ function stringRegion(node, source, host) {
   }
 
   const marker =
-    (host === "python" ? pythonMarker(node, source) : undefined) ?? explicitMarker(node, source);
+    (host === "python" ? pythonMarker(node, source) : undefined) ?? explicitMarker(node.startIndex, source);
 
   if (!marker && host === "python" && node.parent?.type === "expression_statement") {
     return undefined;
@@ -261,7 +303,21 @@ function parsesCleanly(parser, text) {
   }
 }
 
-function parsesWithSqlTrim(parser, root, text) {
+function sqlCharsetClauses(root) {
+  return root.descendantsOfType("ERROR").filter(
+    (node) =>
+      node.parent?.type === "cast" &&
+      node.previousNamedSibling?.type === "char" &&
+      /^character\s+set\s+[a-z_]\w*$/i.test(node.text),
+  );
+}
+
+function parsesWithSqlRecovery(parser, root, text, charsets) {
+  // Validate MariaDB's charset clause as a plain CHAR cast, preserving offsets for TRIM recovery
+  for (const clause of charsets.toReversed()) {
+    text = text.slice(0, clause.startIndex) + clause.text.replace(/[^\r\n]/g, " ") + text.slice(clause.endIndex);
+  }
+
   // Validate TRIM(... 'pad' FROM value) as a regular two-argument call, then use the original tree for highlighting
   const trim =
     /(trim\s*\(\s*)(?:(?:both|leading|trailing)\s+)?('(?:''|\\[\s\S]|[^'\\])*')\s*from\b/iy;
@@ -283,7 +339,7 @@ function parsesWithSqlTrim(parser, root, text) {
   }
 
   if (!parts.length) {
-    return false;
+    return charsets.length > 0 && parsesCleanly(parser, text);
   }
 
   parts.push(text.slice(offset));
@@ -342,7 +398,7 @@ function parsesWithXmlDoctypeSpacing(parser, root, text) {
   );
 }
 
-function acceptsAutomaticParse(target, root, text) {
+function acceptsAutomaticParse(target, root, text, charsets) {
   if (!root.hasError) {
     // The JSON grammar accepts multiple top-level values, but a single payload has just one
     return (
@@ -353,7 +409,7 @@ function acceptsAutomaticParse(target, root, text) {
 
   switch (target.name) {
     case "sql":
-      return parsesWithSqlTrim(target.parser, root, text);
+      return parsesWithSqlRecovery(target.parser, root, text, charsets);
     case "html":
       return parsesWithHtmlRecovery(target.parser, root, text);
     case "xml":
@@ -365,6 +421,10 @@ function acceptsAutomaticParse(target, root, text) {
 
 function tokensFor(target, region, evidence) {
   let text = snippetText(region);
+  const prefix = target.name === "sql" && sqlJoinSignature.test(text.trimStart())
+    ? "SELECT * FROM embedded_source\n"
+    : "";
+  text = prefix + text;
 
   // The Dockerfile grammar expects a line ending after the final instruction
   if (target.name === "dockerfile" && !text.endsWith("\n")) {
@@ -391,7 +451,8 @@ function tokensFor(target, region, evidence) {
       }
     }
 
-    if (!region.marker && !acceptsAutomaticParse(target, tree.rootNode, text)) {
+    const charsets = target.name === "sql" && tree.rootNode.hasError ? sqlCharsetClauses(tree.rootNode) : [];
+    if (!region.marker && !acceptsAutomaticParse(target, tree.rootNode, text, charsets)) {
       return [];
     }
 
@@ -413,8 +474,16 @@ function tokensFor(target, region, evidence) {
       }
     }
 
+    for (const clause of charsets) {
+      colors.fill(-1, clause.startIndex, clause.endIndex);
+      for (const [index, word] of [...clause.text.matchAll(/\S+/g)].entries()) {
+        const start = clause.startIndex + word.index;
+        colors.fill(tokenTypes.indexOf(index === 2 ? "type" : "keyword"), start, start + word[0].length);
+      }
+    }
+
     for (const [start, end] of region.holes) {
-      colors.fill(-1, start, end);
+      colors.fill(-1, start + prefix.length, end + prefix.length);
     }
 
     for (let i = 0; i < text.length; i++) {
@@ -426,7 +495,8 @@ function tokensFor(target, region, evidence) {
     const tokens = [];
     const modifiers = target.name === "json" ? 1 : 0;
 
-    for (const { start: sourceStart, offset, length, sourceOffsets } of region.parts) {
+    for (const { start: sourceStart, offset: partOffset, length, sourceOffsets } of region.parts) {
+      const offset = prefix.length + partOffset;
       const limit = offset + length;
 
       for (let start = offset; start < limit;) {
@@ -527,6 +597,64 @@ export async function createHighlighter(extensionsDirectory, options = {}, log =
     return targets.get(language);
   }
 
+  async function literalRegions(host, source, configuredNodes) {
+    const grammar =
+      languages.get(host)?.grammar ??
+      (Object.hasOwn(builtInGrammars, host) ? grammarPath(host) : undefined);
+
+    if (!grammar) {
+      return [];
+    }
+
+    if (!hosts.has(host)) {
+      hosts.set(
+        host,
+        makeParser(grammar).catch((error) => {
+          log("Cannot load host grammar for " + host + " : " + error.message);
+
+          return undefined;
+        }),
+      );
+    }
+
+    const parser = await hosts.get(host);
+
+    if (!parser) {
+      return [];
+    }
+
+    const inferredNodes = parser.language.types.filter(
+      (name) =>
+        typeof name === "string" &&
+        /(?:^|_)(?:string|quoted|template)(?:_literal|_expression|_value|$)/i.test(name),
+    );
+    const stringNodes = Array.isArray(configuredNodes)
+      ? configuredNodes.filter((node) => typeof node === "string")
+      : (hostStrings[host] ?? [...new Set([...commonStringNodes, ...inferredNodes])]);
+
+    const tree = parser.parse(source);
+
+    if (!tree) {
+      return [];
+    }
+
+    try {
+      const literals = new Map();
+
+      for (const node of tree.rootNode.descendantsOfType(stringNodes)) {
+        const region = stringRegion(node, source, host);
+
+        if (region) {
+          literals.set(node.id, region);
+        }
+      }
+
+      return assembleRegions(tree.rootNode, literals, host);
+    } finally {
+      tree.delete();
+    }
+  }
+
   return {
     async highlight(host, source) {
       host = host.toLowerCase();
@@ -535,65 +663,10 @@ export async function createHighlighter(extensionsDirectory, options = {}, log =
         return [];
       }
 
-      const grammar =
-        languages.get(host)?.grammar ??
-        (Object.hasOwn(builtInGrammars, host) ? grammarPath(host) : undefined);
-
-      if (!grammar) {
-        return [];
-      }
-
-      if (!hosts.has(host)) {
-        hosts.set(
-          host,
-          makeParser(grammar).catch((error) => {
-            log("Cannot load host grammar for " + host + " : " + error.message);
-
-            return undefined;
-          }),
-        );
-      }
-
-      const parser = await hosts.get(host);
-
-      if (!parser) {
-        return [];
-      }
-
       const configuredNodes = options.hosts?.[host]?.stringNodes;
-      const inferredNodes = parser.language.types.filter(
-        (name) =>
-          typeof name === "string" &&
-          /(?:^|_)(?:string|quoted|template)(?:_literal|_expression|_value|$)/i.test(name),
-      );
-      const stringNodes = Array.isArray(configuredNodes)
-        ? configuredNodes.filter((node) => typeof node === "string")
-        : (hostStrings[host] ?? [...new Set([...commonStringNodes, ...inferredNodes])]);
-
-      const tree = parser.parse(source);
-
-      if (!tree) {
-        return [];
-      }
-
-      let regions;
-
-      try {
-        const literals = new Map();
-
-        for (const node of tree.rootNode.descendantsOfType(stringNodes)) {
-          const region = stringRegion(node, source, host);
-
-          if (region) {
-            literals.set(node.id, region);
-          }
-        }
-
-        regions = assembleRegions(tree.rootNode, literals, host);
-      } finally {
-        tree.delete();
-      }
-
+      const regions = host === "ini" && !Array.isArray(configuredNodes)
+        ? iniRegions(source)
+        : await literalRegions(host, source, configuredNodes);
       const tokens = [];
       let genericChecks = 0;
 

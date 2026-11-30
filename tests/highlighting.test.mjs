@@ -296,6 +296,33 @@ test(
   },
 );
 
+test("highlights a multiline INI JOIN without including other settings", { skip: !hasGrammar("sql") }, async () => {
+  const source = [
+    "[report]",
+    "  JOIN=LEFT JOIN accounts AS a ON a.id = report.account_id",
+    "    # commentaire de configuration",
+    "    LEFT JOIN (",
+    "      SELECT owner_id, CAST(CONCAT('Traité', COUNT(*)) AS CHAR CHARACTER SET utf8mb4) AS label",
+    "      FROM events",
+    "      GROUP BY owner_id",
+    "    ) AS totals ON totals.owner_id = report.account_id",
+    "  LABEL=ordinary text",
+    "[other]",
+    "JOIN=Join our team",
+  ].join("\r\n");
+  const tokens = await highlights("ini", source);
+
+  for (const word of ["LEFT", "SELECT", "CAST", "CHARACTER", "SET", "utf8mb4", "totals"]) {
+    assert(tokens.some(({ text, target }) => text === word && target === "sql"), word);
+  }
+  const lastOn = source.indexOf("ON totals");
+  assert(tokens.some(({ start, text }) => start === lastOn && text === "ON"));
+  assert(tokens.every(({ start }) => start >= source.indexOf("LEFT JOIN")));
+  assert(tokens.every(({ start }) => start < source.indexOf("  LABEL=")));
+  const comment = source.indexOf("# commentaire");
+  assert(tokens.every(({ start, text }) => start + text.length <= comment || start >= source.indexOf("LEFT JOIN (")));
+});
+
 test("works across host languages", { skip: !hasGrammar("sql") }, async () => {
   for (const [language, source] of [
     ["javascript", "const q = \`SELECT id FROM users WHERE id = \${id}\`;"],
